@@ -11,6 +11,8 @@
   "YouTube turned down your session: sign in again": "YouTube 拒绝了你的登录，请重新登录",
   "YouTube asks you to sign in to play this": "YouTube 要求登录后才能播放",
   "YouTube Music plays through ffmpeg: install it with Homebrew, or so that it's on the PATH": "YouTube Music 需要 ffmpeg 才能播放：请用 Homebrew 安装，或安装到 PATH 中",
+  "Open this live broadcast on YouTube to listen": "请到 YouTube 收听此直播",
+  "YouTube only returned part of the audio": "YouTube 只返回了部分音频",
   "the audio didn't start in time": "音频没有及时开始播放",
   "no such page": "没有这个页面",
   "Moods & Genres": "心情与流派",

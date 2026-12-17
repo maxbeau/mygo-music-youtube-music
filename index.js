@@ -1183,7 +1183,7 @@ async function locate(id) {
     found = await direct(id);
   } catch (e) {
     // What YouTube won't play, yt-dlp can't either.
-    if (["unavailable", "network", "rateLimited"].includes(e.code)) throw e;
+    if (["unavailable", "unsupported", "network", "rateLimited"].includes(e.code)) throw e;
     console.warn(`finding ${id}'s audio: ${e.message}`);
     visitor = "";
     found = await throughYtdlp(id, e);
@@ -1207,9 +1207,27 @@ async function visitorData() {
 // The audio of the highest bit rate, as yt-dlp picks it: in the track's own
 // language, and as it was mixed, rather than the copy with its range
 // compressed, which YouTube lists beside it.
+function liveUnsupported() {
+  return fail("unsupported", t("Open this live broadcast on YouTube to listen"));
+}
+
+function incompleteAudio() {
+  return fail("incompleteAudio", t("YouTube only returned part of the audio"));
+}
+
+function durationMs(seconds) {
+  const value = Number(seconds);
+  return Number.isFinite(value) && value > 0 ? Math.round(value * 1000) : 0;
+}
+
 async function direct(id) {
   const r = await call("player", { videoId: id, contentCheckOk: true, racyCheckOk: true }, visionOS(await visitorData()));
   const status = r.playabilityStatus || {};
+  const details = r.videoDetails;
+  const live = r.microformat?.playerMicroformatRenderer?.liveBroadcastDetails;
+  if (details?.isLive === true || live?.isLiveNow === true || status.status === "LIVE_STREAM_OFFLINE") {
+    throw liveUnsupported();
+  }
   if (status.status !== "OK") {
     const why = status.reason || `YouTube says ${status.status || "nothing"} of this`;
     throw status.status === "UNPLAYABLE" || status.status === "ERROR" ? fail("unavailable", why) : new Error(why);
@@ -1221,7 +1239,9 @@ async function direct(id) {
     if (!best || f.bitrate > best.bitrate) best = f;
   }
   if (!best) throw new Error(t("YouTube listed no audio to play as it is"));
-  return { url: best.url, http_headers: { "User-Agent": webUA }, gain: gainOf(r.playerConfig?.audioConfig), direct: true };
+  const duration = durationMs(details?.lengthSeconds) || durationMs(Number(best.approxDurationMs) / 1000);
+  return { url: best.url, http_headers: { "User-Agent": webUA },
+    gain: gainOf(r.playerConfig?.audioConfig), duration, direct: true };
 }
 
 // The app's gain is ReplayGain's, which brings a track to -18 LUFS, and YouTube
@@ -1252,7 +1272,7 @@ async function throughYtdlp(id, why) {
     "--config-locations", "-",
     "--no-warnings", "--no-playlist", "--no-progress",
     ...whatYtdlpAsks(),
-    "--print", "%(.{url,http_headers})j",
+    "--print", "%(.{url,http_headers,duration,is_live,live_status})j",
   ];
   for (const runtime of ["deno", "node", "bun"]) {
     const path = await program(runtime, "--version");
@@ -1272,7 +1292,9 @@ async function throughYtdlp(id, why) {
   const code = await proc.wait();
   clearTimeout(timer);
   if (code !== 0 || !lines.length) throw ytdlpFailure(proc.errorOutput());
-  return { ...JSON.parse(lines[lines.length - 1]), direct: false };
+  const found = JSON.parse(lines[lines.length - 1]);
+  if (found.is_live === true || ["is_live", "is_upcoming"].includes(found.live_status)) throw liveUnsupported();
+  return { ...found, duration: durationMs(found.duration), direct: false };
 }
 
 // Which of YouTube's apps yt-dlp asks as, and for what. Signed out, its own
@@ -1361,40 +1383,62 @@ async function serve(source, bitRate) {
     const at = serving.indexOf(proc);
     if (at >= 0) serving.splice(at, 1);
   });
-  // It says what it's reading right before it opens the port. Trying the port
-  // isn't a way to find out: it would take the one request ffmpeg answers.
+  // Wait for both the input and its timing, which may be logged separately.
+  // Connecting to check readiness would consume ffmpeg's only connection.
   const until = Date.now() + 15000;
-  while (!proc.errorOutput().includes("Input #0")) {
-    if (stopped) throw new Error(`ffmpeg stopped: ${proc.errorOutput().trim().split("\n").pop()}`);
+  for (;;) {
+    const output = proc.errorOutput();
+    if (stopped) throw new Error(`ffmpeg stopped: ${output.trim().split("\n").pop()}`);
+    const timing = output.match(/Duration:\s*(N\/A|\d+:\d{2}:\d{2}(?:\.\d+)?),\s*(?:start:\s*(N\/A|-?\d+(?:\.\d+)?),|bitrate:)/);
+    if (output.includes("Input #0") && timing) {
+      const seconds = secondsOfFFmpegClock(timing[1]);
+      const start = Number(timing[2]);
+      // An isolated DASH segment has a huge timestamp but only a few
+      // seconds between its reported end and start. This is not seekable
+      // song audio. A full archived broadcast can still be played.
+      if (start > 60 && seconds > start && seconds - start <= 12) {
+        proc.kill();
+        throw liveUnsupported();
+      }
+      if (source.duration >= 30000 && seconds > 0 && seconds * 1000 < source.duration / 2) {
+        proc.kill();
+        throw incompleteAudio();
+      }
+      await sleep(100);
+      return { url: `http://127.0.0.1:${port}/`, duration: source.duration || durationMs(seconds) };
+    }
     if (Date.now() > until) {
       proc.kill();
       throw new Error(t("the audio didn't start in time"));
     }
     await sleep(30);
   }
-  await sleep(100);
-  return `http://127.0.0.1:${port}/`;
+}
+
+function secondsOfFFmpegClock(clock) {
+  return clock === "N/A" ? 0 : clock.split(":").reduce((sum, n) => sum * 60 + Number(n), 0);
 }
 
 export async function stream({ id, quality }) {
   const kbps = quality === "standard" ? 128 : 192;
   let source = await locate(id);
-  let url;
+  let audio;
   try {
-    url = await serve(source, kbps);
+    audio = await serve(source, kbps);
   } catch (e) {
     if (e.code === "rateLimited" || e.code === "network") throw e;
     // An address may stop working before it said it would, and YouTube now and
     // then turns down one it just gave out: yt-dlp may find one that works.
     located.delete(id);
-    if (!source.direct || e.code === "setup") throw e;
+    if (!source.direct || ["setup", "unsupported"].includes(e.code)) throw e;
     console.warn(`playing ${id} as YouTube gave it: ${e.message}`);
-    source = { ...(await throughYtdlp(id, e)), gain: source.gain, at: Date.now() };
-    url = await serve(source, kbps);
+    const fallback = await throughYtdlp(id, e);
+    source = { ...fallback, duration: fallback.duration || source.duration, gain: source.gain, at: Date.now() };
+    audio = await serve(source, kbps);
     located.set(id, source);
   }
   return {
-    url,
+    ...audio,
     type: "mp3",
     quality: kbps === 128 ? "standard" : "high",
     bitRate: kbps * 1000,
